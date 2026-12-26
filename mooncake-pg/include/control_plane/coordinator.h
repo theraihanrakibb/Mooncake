@@ -266,6 +266,9 @@ class CentralizedCoordinatorStateMachine : public CoordinatorStateMachine {
     static constexpr auto kHeartbeatTimeout = std::chrono::seconds(30);
 
     bool invalidateAgentSession(GlobalRank rank);
+    void failBootstrappingGroupsForRank(
+        GlobalRank rank, const char* reason,
+        std::vector<CoordinatorEffect>& effects);
 
     void handleTimedOutAgent(GlobalRank rank, const char* reason,
                              std::vector<CoordinatorEffect>& effects);

@@ -242,10 +242,11 @@ CentralizedCoordinatorStateMachine::handleUnregisterAgent(
         return result;
     }
 
-    // Agent lifetime is process-scoped and independent from every group. This
-    // RPC does not change GroupView; group lifecycle and fault handling remain
-    // separate operations.
+    // Ready groups keep their independent lifecycle. An explicitly terminated
+    // founding session, however, cannot finish an in-progress bootstrap.
     if (invalidateAgentSession(req.rank)) {
+        failBootstrappingGroupsForRank(req.rank, "agent unregistered",
+                                       result.effects);
         result.effects.push_back(makeRankStateEffect(req.rank));
         updateTransferEndpoints(result.effects);
         updateRankStates(result.effects);
@@ -374,10 +375,12 @@ CentralizedCoordinatorStateMachine::handleUnregisterGroup(
         return result;
     }
 
-    // An active initializer may unregister before its NACK arrives, even
-    // after its earlier ACK. Bootstrap must not commit in that race.
+    // An active initializer may unregister before publishing its endpoint,
+    // or before its NACK arrives even after an earlier ACK.
     const bool abort_bootstrap =
-        view.status == GroupStatus::BootstrapSyncing && member.isActive();
+        (view.status == GroupStatus::Bootstrapping ||
+         view.status == GroupStatus::BootstrapSyncing) &&
+        member.isActive();
     member.status = GroupMemberState::Left;
     member.endpoint = std::nullopt;
     view.epoch++;
@@ -827,6 +830,21 @@ bool CentralizedCoordinatorStateMachine::invalidateAgentSession(
     return true;
 }
 
+void CentralizedCoordinatorStateMachine::failBootstrappingGroupsForRank(
+    GlobalRank rank, const char* reason,
+    std::vector<CoordinatorEffect>& effects) {
+    for (const auto& [group_id, view] : group_views_) {
+        if ((view.status == GroupStatus::Bootstrapping ||
+             view.status == GroupStatus::BootstrapSyncing) &&
+            view.members[rank].isActive()) {
+            failGroupView(group_id,
+                          "rank " + std::to_string(rank) +
+                              " lost before bootstrap completed: " + reason,
+                          effects);
+        }
+    }
+}
+
 void CentralizedCoordinatorStateMachine::handleTimedOutAgent(
     GlobalRank rank, const char* reason,
     std::vector<CoordinatorEffect>& effects) {
@@ -837,7 +855,9 @@ void CentralizedCoordinatorStateMachine::handleTimedOutAgent(
               << " state=" << static_cast<int>(previous_state)
               << " reason=" << reason;
 
+    failBootstrappingGroupsForRank(rank, reason, effects);
     for (auto& [group_id, view] : group_views_) {
+        if (view.status == GroupStatus::Failed) continue;
         auto& member = view.members[rank];
         bool view_changed = false;
 
@@ -1138,9 +1158,8 @@ void CentralizedCoordinatorStateMachine::applyAutoDeactivate(
     auto healthy_set = extendHealthySet();
 
     // For auto_deactivate groups, remove unhealthy ranks from the active set.
-    // However, during bootstrap we do NOT do this: we wait for full mutual
-    // connectivity and let waitUntilGroupReady() time out if a peer is truly
-    // dead.
+    // During bootstrap, temporary link loss must not silently shrink the
+    // group. A terminated Agent session is handled separately.
     for (auto& [group_id, view] : group_views_) {
         if (!view.auto_deactivate) continue;
         if (view.status != GroupStatus::Ready) continue;
