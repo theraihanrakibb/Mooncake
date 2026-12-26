@@ -137,6 +137,7 @@ class ViewAckFixture : public testing::Test {
    protected:
     CentralizedCoordinatorStateMachine coordinator{2};
     GroupView view;
+    bool publish_endpoints = true;
 
     void SetUp() override {
         for (GlobalRank rank = 0; rank < 2; ++rank) {
@@ -166,6 +167,10 @@ class ViewAckFixture : public testing::Test {
             auto registered = coordinator.handleRegisterGroup(req).response;
             ASSERT_TRUE(registered.success) << registered.reject_reason;
             view = registered.view;
+        }
+        if (!publish_endpoints) {
+            ASSERT_EQ(view.status, GroupStatus::Bootstrapping);
+            return;
         }
         for (GlobalRank rank = 0; rank < 2; ++rank) {
             PublishEndpointRequest req;
@@ -225,6 +230,101 @@ TEST_F(ViewAckFixture, UnregisterRacingNackCannotCommitBootstrap) {
                     .handleViewUpdateAck(view.group_id, 1, view.epoch, false,
                                          "late NACK")
                     .effects.empty());
+}
+
+class EarlyBootstrapFixture : public ViewAckFixture {
+   protected:
+    void SetUp() override {
+        publish_endpoints = false;
+        ViewAckFixture::SetUp();
+    }
+};
+
+TEST_F(EarlyBootstrapFixture, FoundingRankLeavingBeforeEndpointFailsGroup) {
+    auto removed = coordinator.handleUnregisterGroup({view.group_id, 1, 101});
+    ASSERT_TRUE(removed.response.success);
+    bool failed = false;
+    for (const auto& effect : removed.effects) {
+        if (const auto* push = std::get_if<PushViewUpdate>(&effect)) {
+            failed |= push->view.group_id == view.group_id &&
+                      push->view.status == GroupStatus::Failed;
+        }
+    }
+    EXPECT_TRUE(failed);
+}
+
+TEST_F(EarlyBootstrapFixture, FoundingAgentUnregisterFailsGroup) {
+    auto removed = coordinator.handleUnregisterAgent({1, 101});
+    ASSERT_TRUE(removed.response.success);
+    bool failed = false;
+    for (const auto& effect : removed.effects) {
+        if (const auto* push = std::get_if<PushViewUpdate>(&effect)) {
+            failed |= push->view.group_id == view.group_id &&
+                      push->view.status == GroupStatus::Failed;
+        }
+    }
+    EXPECT_TRUE(failed);
+}
+
+TEST_F(ViewAckFixture, ReadyGroupAgentUnregisterRemainsGroupScoped) {
+    coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true);
+    auto ready =
+        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true);
+    ASSERT_NE(pushed(ready), nullptr);
+    ASSERT_EQ(pushed(ready)->status, GroupStatus::Ready);
+    auto removed = coordinator.handleUnregisterAgent({1, 101});
+    ASSERT_TRUE(removed.response.success);
+    for (const auto& effect : removed.effects) {
+        if (const auto* push = std::get_if<PushViewUpdate>(&effect))
+            EXPECT_NE(push->view.status, GroupStatus::Failed);
+    }
+}
+
+TEST_F(ViewAckFixture, AgentUnregisterBeforeBootstrapAckFailsGroup) {
+    ASSERT_TRUE(
+        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true)
+            .effects.empty());
+    auto removed = coordinator.handleUnregisterAgent({1, 101});
+    ASSERT_TRUE(removed.response.success);
+    const GroupView* failed = nullptr;
+    for (const auto& effect : removed.effects) {
+        if (const auto* push = std::get_if<PushViewUpdate>(&effect)) {
+            if (push->view.group_id == view.group_id) failed = &push->view;
+        }
+    }
+    ASSERT_NE(failed, nullptr);
+    EXPECT_EQ(failed->status, GroupStatus::Failed);
+    ASSERT_TRUE(failed->failure_reason);
+    EXPECT_NE(failed->failure_reason->find("rank 1"), std::string::npos);
+    EXPECT_TRUE(
+        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true)
+            .effects.empty());
+}
+
+TEST_F(ViewAckFixture, TransientLinkFailureDoesNotAbortBootstrap) {
+    LinkEventReport report;
+    report.reporter_rank = 0;
+    report.agent_session_id = 100;
+    report.reporter_rank_epoch = 1;
+    report.report_id = 2;
+    report.events.assign(2, LinkEvent::EventType::Success);
+    report.events[1] = LinkEvent::EventType::Failure;
+    report.target_rank_epochs.assign(2, 1);
+    auto down = coordinator.handleLinkEventReport(report);
+    for (const auto& effect : down.effects) {
+        if (const auto* push = std::get_if<PushViewUpdate>(&effect))
+            EXPECT_NE(push->view.status, GroupStatus::Failed);
+    }
+    report.report_id = 3;
+    report.events[1] = LinkEvent::EventType::Success;
+    coordinator.handleLinkEventReport(report);
+    EXPECT_TRUE(
+        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true)
+            .effects.empty());
+    auto ready =
+        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true);
+    ASSERT_NE(pushed(ready), nullptr);
+    EXPECT_EQ(pushed(ready)->status, GroupStatus::Ready);
 }
 
 TEST_F(ViewAckFixture, AcknowledgedRankLeavingStillAbortsBootstrap) {

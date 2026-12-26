@@ -209,9 +209,8 @@ PGResult<void> AgentHost::waitUntilRegistered(
 // Block until the group reaches Ready status (all active ranks ACKed the
 // bootstrap ViewUpdate). Returns a timeout error if the deadline expires.
 //
-// Note: if a peer dies during the BootstrapSyncing phase, the Coordinator
-// will not transition the group to Ready, and this call will hang until
-// the timeout expires.  The caller should handle this as a bootstrap failure.
+// A terminal view failure resolves the waiter immediately. Transient link
+// failures may recover before the caller's deadline.
 PGResult<GroupView> AgentHost::waitUntilGroupReady(
     GroupId group_id, std::chrono::milliseconds timeout) {
     auto promise = std::make_shared<std::promise<PGResult<GroupView>>>();
