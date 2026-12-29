@@ -55,6 +55,14 @@ participating ranks must advertise the same recursive-doubling endpoint
 version. The multi-channel layout uses endpoint version 1. Choose a bound from
 measurements on your workload.
 
+For the new GPU collective backend, bootstrap and membership admission use
+the same selected-provider compatibility checks. A confirmed incompatible
+algorithm or required protocol endpoint rejects bootstrap instead of waiting
+for the readiness timeout. During a running group, an incompatible candidate
+is rejected before publication; the existing active membership is preserved.
+These checks assume that advertised provider payloads and installed device
+resources remain valid.
+
 `MOONCAKE_PG_COLLECTIVE_ALGORITHM` applies only to groups that select the new
 GPU backend; legacy GPU groups log a warning and ignore it, and CPU groups are
 unaffected. Every active rank must support each algorithm in the effective
