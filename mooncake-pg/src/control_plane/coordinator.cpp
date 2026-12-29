@@ -108,6 +108,10 @@ CentralizedCoordinatorStateMachine::handleRegisterAgent(
         return result;
     }
 
+    if (info.agent_session_id != 0) {
+        retireBootstrapRank(req.rank, "founding Agent session replaced",
+                            result.effects);
+    }
     ++info.rank_epoch;
     info.agent_addr = req.agent_addr;
     info.te_server_name = req.te_server_name;
@@ -127,6 +131,7 @@ CentralizedCoordinatorStateMachine::handleRegisterAgent(
     info.last_link_event_report_id = 0;
 
     for (auto& [group_id, view] : group_views_) {
+        if (view.status == GroupStatus::BootstrapRejected) continue;
         auto& member = view.members[req.rank];
         // AwaitingActivation is an uncommitted promise made by the old Agent
         // session, so a new rank epoch cancels it. Active membership is already
@@ -242,11 +247,11 @@ CentralizedCoordinatorStateMachine::handleUnregisterAgent(
         return result;
     }
 
-    // Ready groups keep their independent lifecycle. An explicitly terminated
-    // founding session, however, cannot finish an in-progress bootstrap.
+    // Running groups keep their independent lifecycle. A founding session
+    // that terminates cannot finish an in-progress bootstrap.
     if (invalidateAgentSession(req.rank)) {
-        failBootstrappingGroupsForRank(req.rank, "agent unregistered",
-                                       result.effects);
+        retireBootstrapRank(req.rank, "founding Agent unregistered",
+                            result.effects);
         result.effects.push_back(makeRankStateEffect(req.rank));
         updateTransferEndpoints(result.effects);
         updateRankStates(result.effects);
@@ -279,6 +284,26 @@ CentralizedCoordinatorStateMachine::handleRegisterGroup(
     auto group_id = resolveGroupId(req, result.response, new_group);
     if (!group_id.has_value()) return result;
 
+    if (!new_group) {
+        const auto& existing = group_views_.at(*group_id);
+        if (existing.status == GroupStatus::BootstrapRejected) {
+            // Preserve the terminal decision for late/retried registration.
+            result.response.success = true;
+            result.response.view = existing;
+            return result;
+        }
+        if ((existing.status == GroupStatus::Ready ||
+             existing.status == GroupStatus::BootstrapSyncing) &&
+            existing.members[req.rank].isActive()) {
+            auto candidate = existing;
+            candidate.members[req.rank].preferred_gpu_collective_backend =
+                req.preferred_gpu_collective_backend;
+            if (auto valid = validateCollectiveSelection(candidate); !valid) {
+                result.response.reject_reason = std::move(valid).error().message;
+                return result;
+            }
+        }
+    }
     processGroupRegistration(req, *group_id, result.effects);
 
     if (new_group) {
@@ -319,8 +344,9 @@ CentralizedCoordinatorStateMachine::handleConfirmReadyForActivation(
     }
 
     auto& view = group_it->second;
-    if (view.status == GroupStatus::Failed) {
-        result.response.reject_reason = "group view installation failed";
+    if (view.status == GroupStatus::BootstrapRejected) {
+        result.response.reject_reason =
+            view.bootstrap_reject_reason.value_or("group bootstrap rejected");
         return result;
     }
     auto& member = view.members[req.rank];
@@ -375,25 +401,21 @@ CentralizedCoordinatorStateMachine::handleUnregisterGroup(
         return result;
     }
 
-    // An active initializer may unregister before publishing its endpoint,
-    // or before its NACK arrives even after an earlier ACK.
     const bool abort_bootstrap =
         (view.status == GroupStatus::Bootstrapping ||
-         view.status == GroupStatus::BootstrapSyncing) &&
-        member.isActive();
+         view.status == GroupStatus::BootstrapSyncing) && member.isActive();
     member.status = GroupMemberState::Left;
     member.endpoint = std::nullopt;
     view.epoch++;
+    if (abort_bootstrap) {
+        rejectBootstrap(view, "founding rank left before bootstrap completed",
+                        result.effects);
+    }
     rejectPendingProposals(req.group_id, req.rank, "target rank left the group",
                            result.effects);
     rejectPendingSyncs(req.group_id, req.rank, "rank left the group",
                        result.effects);
-    if (abort_bootstrap) {
-        failGroupView(req.group_id, "rank left before bootstrap completed",
-                      result.effects);
-    } else {
-        dropRankFromPendingBarriers(req.group_id, req.rank, result.effects);
-    }
+    dropRankFromPendingBarriers(req.group_id, req.rank, result.effects);
 
     // Don't push a ViewUpdate when other members remain. The departing
     // rank's unregister races with in-flight collectives on survivors:
@@ -425,11 +447,24 @@ CentralizedCoordinatorStateMachine::handlePublishEndpoint(
         }
 
         const auto& view = it->second;
-        if (view.status == GroupStatus::Failed) {
-            result.response.reject_reason = "group view installation failed";
+        if (view.status == GroupStatus::BootstrapRejected) {
+            result.response.reject_reason =
+                view.bootstrap_reject_reason.value_or("group bootstrap rejected");
             return result;
         }
         const auto& member = view.members[req.rank];
+        if (view.status == GroupStatus::BootstrapSyncing) {
+            // The initial view is already under the ACK barrier. Permit an
+            // idempotent retry, but not a different payload under that barrier.
+            auto incoming = ep.endpoint_info;
+            if (member.endpoint) {
+                incoming.endpoint_epoch = member.endpoint->endpoint_epoch;
+            }
+            if (!member.endpoint || *member.endpoint != incoming) {
+                result.response.reject_reason = "bootstrap view is awaiting ACKs";
+                return result;
+            }
+        }
         const auto& device_group_endpoint = ep.endpoint_info.device_collective;
         if (!device_group_endpoint.empty() &&
             !ranks_[req.rank].collective_workspace_endpoint.has_value()) {
@@ -438,7 +473,9 @@ CentralizedCoordinatorStateMachine::handlePublishEndpoint(
                 "but the rank did not publish one";
             return result;
         }
-        if (view.status == GroupStatus::Ready && member.isActive() &&
+        if ((view.status == GroupStatus::Ready ||
+             view.status == GroupStatus::BootstrapSyncing) &&
+            member.isActive() &&
             view.gpu_collective_backend == GpuCollectiveBackend::New) {
             auto candidate = view;
             candidate.members[req.rank].endpoint = ep.endpoint_info;
@@ -452,6 +489,7 @@ CentralizedCoordinatorStateMachine::handlePublishEndpoint(
 
     for (const auto& ep : req.endpoints) {
         auto& view = group_views_.at(ep.group_id);
+        if (view.status == GroupStatus::BootstrapSyncing) continue;
         auto& member = view.members[req.rank];
         member.endpoint = ep.endpoint_info;
         member.endpoint->endpoint_epoch = ++endpoint_epochs_[req.rank];
@@ -595,13 +633,10 @@ CentralizedCoordinatorStateMachine::handleSyncAfterFailure(
         return result;
     }
     auto view_it = group_views_.find(req.group_id);
-    if (view_it == group_views_.end() ||
-        view_it->second.status == GroupStatus::Failed) {
+    if (view_it == group_views_.end()) {
         SyncAfterFailureResponse response;
         response.status = SyncAfterFailureStatus::Rejected;
-        response.reject_reason = view_it == group_views_.end()
-                                     ? "group not found"
-                                     : "group view installation failed";
+        response.reject_reason = "group not found";
         result.effects.push_back(ReplySync{sync_id, response});
         return result;
     }
@@ -638,32 +673,10 @@ CoordinatorApplyResult<void>
 CentralizedCoordinatorStateMachine::handleViewUpdateAck(GroupId group_id,
                                                         GlobalRank rank,
                                                         uint64_t epoch,
-                                                        bool applied,
-                                                        std::string error_msg) {
+                                                        bool applied) {
     CoordinatorApplyResult<void> result;
 
-    if (!applied) {
-        auto view_it = group_views_.find(group_id);
-        // Ignore an obsolete NACK, a non-member, or an ACK from a rank
-        // already counted at this epoch. Do not fail an unrelated group.
-        if (error_msg.empty() || view_it == group_views_.end() ||
-            view_it->second.status == GroupStatus::Failed || rank < 0 ||
-            rank >= max_world_size_ ||
-            !view_it->second.members[rank].isMember()) {
-            return result;
-        }
-        auto group_it = pending_barriers_.find(group_id);
-        bool required = view_it->second.epoch == epoch &&
-                        view_it->second.members[rank].isActive();
-        if (group_it != pending_barriers_.end()) {
-            auto epoch_it = group_it->second.find(epoch);
-            if (epoch_it != group_it->second.end())
-                required = epoch_it->second.waiting_acks.contains(rank);
-        }
-        if (!required) return result;
-        failGroupView(group_id, error_msg, result.effects);
-        return result;
-    }
+    if (!applied) return result;
 
     auto group_it = pending_barriers_.find(group_id);
     if (group_it == pending_barriers_.end()) return result;
@@ -830,19 +843,48 @@ bool CentralizedCoordinatorStateMachine::invalidateAgentSession(
     return true;
 }
 
-void CentralizedCoordinatorStateMachine::failBootstrappingGroupsForRank(
+void CentralizedCoordinatorStateMachine::rejectBootstrap(
+    GroupView& view, std::string reason,
+    std::vector<CoordinatorEffect>& effects) {
+    if (view.status != GroupStatus::Bootstrapping &&
+        view.status != GroupStatus::BootstrapSyncing) {
+        return;
+    }
+    view.status = GroupStatus::BootstrapRejected;
+    view.bootstrap_reject_reason = std::move(reason);
+    ++view.epoch;
+    // Remove the bootstrap barrier before notifying waiters. Late ACKs
+    // must not commit a rejected view.
+    pending_barriers_.erase(view.group_id);
+    effects.push_back(PushViewUpdate{view});
+    tryAdmitPendingProposals(view.group_id, effects);
+}
+
+void CentralizedCoordinatorStateMachine::retireBootstrapRank(
     GlobalRank rank, const char* reason,
     std::vector<CoordinatorEffect>& effects) {
-    for (const auto& [group_id, view] : group_views_) {
-        if ((view.status == GroupStatus::Bootstrapping ||
-             view.status == GroupStatus::BootstrapSyncing) &&
-            view.members[rank].isActive()) {
-            failGroupView(group_id,
-                          "rank " + std::to_string(rank) +
-                              " lost before bootstrap completed: " + reason,
-                          effects);
+    std::vector<GroupId> empty_groups;
+    for (auto& [group_id, view] : group_views_) {
+        auto& member = view.members[rank];
+        if (member.isActive() &&
+            (view.status == GroupStatus::Bootstrapping ||
+             view.status == GroupStatus::BootstrapSyncing)) {
+            member.status = GroupMemberState::Left;
+            member.endpoint = std::nullopt;
+            rejectBootstrap(view, "rank " + std::to_string(rank) + ": " + reason,
+                            effects);
+        } else if (view.status == GroupStatus::BootstrapRejected &&
+                   member.isMember()) {
+            member.status = GroupMemberState::Left;
+            member.endpoint = std::nullopt;
+            ++view.epoch;
+        }
+        if (view.status == GroupStatus::BootstrapRejected &&
+            canEraseGroup(view)) {
+            empty_groups.push_back(group_id);
         }
     }
+    for (const auto& group_id : empty_groups) eraseGroup(group_id, effects);
 }
 
 void CentralizedCoordinatorStateMachine::handleTimedOutAgent(
@@ -855,9 +897,9 @@ void CentralizedCoordinatorStateMachine::handleTimedOutAgent(
               << " state=" << static_cast<int>(previous_state)
               << " reason=" << reason;
 
-    failBootstrappingGroupsForRank(rank, reason, effects);
+    retireBootstrapRank(rank, reason, effects);
     for (auto& [group_id, view] : group_views_) {
-        if (view.status == GroupStatus::Failed) continue;
+        if (view.status == GroupStatus::BootstrapRejected) continue;
         auto& member = view.members[rank];
         bool view_changed = false;
 
@@ -1158,8 +1200,8 @@ void CentralizedCoordinatorStateMachine::applyAutoDeactivate(
     auto healthy_set = extendHealthySet();
 
     // For auto_deactivate groups, remove unhealthy ranks from the active set.
-    // During bootstrap, temporary link loss must not silently shrink the
-    // group. A terminated Agent session is handled separately.
+    // During bootstrap, transient connectivity loss must not shrink the group.
+    // Termination of a founding Agent is handled by retireBootstrapRank.
     for (auto& [group_id, view] : group_views_) {
         if (!view.auto_deactivate) continue;
         if (view.status != GroupStatus::Ready) continue;
@@ -1505,6 +1547,11 @@ void CentralizedCoordinatorStateMachine::checkGroupTransitions(
                         << "[COORD] Collective selection blocked bootstrap"
                         << " group=" << group_id << " "
                         << selection.error().message;
+                    // Every founding rank is now activatable, with its current
+                    // endpoint and installed routes. Selection failure here is
+                    // a confirmed incompatibility, not a missing endpoint.
+                    rejectBootstrap(view, std::move(selection).error().message,
+                                    effects);
                     continue;
                 }
                 if (*selection) {
@@ -1752,7 +1799,6 @@ void CentralizedCoordinatorStateMachine::processGroupRegistration(
     }
 
     auto& view = it->second;
-    if (view.status == GroupStatus::Failed) return;
 
     // If the request rank order is longer, the extra ranks are
     // not activated here.  They must be activated via a subsequent
@@ -1869,38 +1915,6 @@ CoordinatorEffect CentralizedCoordinatorStateMachine::makeRankStateEffect(
                                             ranks_[rank].state}};
 }
 
-void CentralizedCoordinatorStateMachine::failGroupView(
-    GroupId group_id, const std::string& reason,
-    std::vector<CoordinatorEffect>& effects) {
-    auto& view = group_views_.at(group_id);
-    if (view.status == GroupStatus::Failed) return;
-    LOG(ERROR) << "[COORD] View installation failed group=" << group_id
-               << " epoch=" << view.epoch << ": " << reason;
-    // Some peers may already have applied the proposed epoch. Rolling back
-    // locally would violate the monotonic view protocol. Abort this group.
-    view.status = GroupStatus::Failed;
-    view.failure_reason = reason;
-    ++view.epoch;
-    effects.push_back(PushViewUpdate{view});
-    auto barriers = pending_barriers_.find(group_id);
-    if (barriers != pending_barriers_.end()) {
-        for (const auto& [_, barrier] : barriers->second) {
-            if (auto* proposal =
-                    std::get_if<PendingViewUpdateBarrier::ProposalCommit>(
-                        &barrier.commit)) {
-                effects.push_back(ReplyProposal{
-                    proposal->propose_id,
-                    {ProposalStatus::Rejected, view.epoch, {}, reason}});
-            }
-        }
-        pending_barriers_.erase(barriers);
-    }
-    tryAdmitPendingProposals(group_id, effects);
-    for (GlobalRank rank = 0; rank < max_world_size_; ++rank) {
-        rejectPendingSyncs(group_id, rank, reason, effects);
-    }
-}
-
 void CentralizedCoordinatorStateMachine::commitBarrier(
     PendingViewUpdateBarrier barrier, std::vector<CoordinatorEffect>& effects) {
     std::visit(
@@ -1946,10 +1960,9 @@ void CentralizedCoordinatorStateMachine::commitBarrier(
             },
             [&](const PendingViewUpdateBarrier::BootstrapCommit&) {
                 auto it = group_views_.find(barrier.group_id);
-                if (it == group_views_.end() ||
-                    it->second.status != GroupStatus::BootstrapSyncing)
-                    return;
+                if (it == group_views_.end()) return;
                 GroupView& view = it->second;
+                if (view.status != GroupStatus::BootstrapSyncing) return;
                 view.status = GroupStatus::Ready;
                 view.epoch++;
                 effects.push_back(PushViewUpdate{view});

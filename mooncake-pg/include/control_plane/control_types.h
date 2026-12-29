@@ -297,15 +297,15 @@ struct GroupMember {
 //                        to become Healthy with valid endpoints.
 //   BootstrapSyncing   - Coordinator initiated 2PC barrier; waiting for all
 //                        active ranks to ACK the initial ViewUpdate.
-//                        If a peer dies here, waitUntilGroupReady() hangs
-//                        until its timeout.
+//   BootstrapRejected - confirmed incompatibility or founding session loss;
+//                        the rejected view is not installed and cannot commit.
 //   Ready              - barrier complete; all ranks ready for data-plane
 //                        transfers.
 enum class GroupStatus : uint8_t {
     Bootstrapping = 0,
     BootstrapSyncing = 1,
     Ready = 2,
-    Failed = 3,  // terminal: view installation failed; destroy the group
+    BootstrapRejected = 3,
 };
 
 // Coordinator-provided algorithm policy in priority order for each operation.
@@ -332,9 +332,7 @@ struct GroupView {
     int32_t max_group_size = 0;          // fixed in-group slot capacity
     std::vector<GlobalRank> rank_order;  // InGroupRank -> GlobalRank
     std::vector<GroupMember> members;    // indexed by GlobalRank
-
-    // Additive wire field: older peers ignore this reason.
-    struct_pack::compatible<std::string, 20261224> failure_reason;
+    struct_pack::compatible<std::string, 20261229> bootstrap_reject_reason;
 
     bool operator==(const GroupView&) const = default;
 };

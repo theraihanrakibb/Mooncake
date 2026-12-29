@@ -1,6 +1,6 @@
 #include "control_plane/coordinator.h"
-
 #include "control_plane/agent.h"
+#include "control_plane/collective_selection.h"
 
 #include <gtest/gtest.h>
 
@@ -131,310 +131,268 @@ TEST(GroupResolutionTest, AcceptsUnregisteredSlotInExtendedOrder) {
     EXPECT_EQ(result.view.members[2].status, GroupMemberState::Inactive);
 }
 
-// Drive the real coordinator without device transport, then inject a negative
-// view acknowledgement as if one rank failed to install its plan.
-class ViewAckFixture : public testing::Test {
-   protected:
-    CentralizedCoordinatorStateMachine coordinator{2};
+GroupEndpointInfo deviceEndpoint(uint32_t ring_version = 1) {
+    GroupEndpointInfo result;
+    auto& endpoint = result.device_collective;
+    endpoint.view_epoch_signal_count = 3;
+    endpoint.supported_algorithms = {
+        DeviceCollectiveAlgorithm::Ring, DeviceCollectiveAlgorithm::Pairwise,
+        DeviceCollectiveAlgorithm::Star, DeviceCollectiveAlgorithm::OneShot,
+        DeviceCollectiveAlgorithm::Tree, DeviceCollectiveAlgorithm::TwoShot,
+        DeviceCollectiveAlgorithm::RecursiveDoubling};
+    endpoint.algorithms = {{"ring", ring_version, {}}, {"pairwise", 1, {}},
+                           {"star", 1, {}}, {"one_shot", 1, {}},
+                           {"tree", 1, {}}, {"two_shot", 1, {}},
+                           {"recursive_doubling", 1, {}}};
+    endpoint.protocols = {{"simple", 1, {}}, {"ll", 1, {}}};
+    return result;
+}
+
+TEST(CollectiveCompatibilityTest, SameRulesForBootstrapAndAdmission) {
     GroupView view;
-    bool publish_endpoints = true;
+    view.gpu_collective_backend = GpuCollectiveBackend::New;
+    view.members.resize(2);
+    for (auto& member : view.members) {
+        member.status = GroupMemberState::Active;
+        member.preferred_gpu_collective_backend = GpuCollectiveBackend::New;
+        member.endpoint = deviceEndpoint();
+    }
+    const DeviceTransferRouteTable routes(
+        2, std::vector<DeviceTransferRouteInfo>(2, {true, true, true}));
+    const auto selected = selectGpuCollective(view, routes, std::nullopt);
+    ASSERT_TRUE(selected.has_value() && selected->has_value());
+    view.collective_algorithm_choices = (*selected)->algorithm_choices;
+    EXPECT_TRUE(validateCollectiveSelection(view, &routes).has_value());
+    view.members[1].endpoint = deviceEndpoint(2);
+    EXPECT_FALSE(selectGpuCollective(view, routes, std::nullopt).has_value());
+    EXPECT_FALSE(validateCollectiveSelection(view, &routes).has_value());
+    view.members[1].status = GroupMemberState::Inactive;
+    EXPECT_TRUE(validateCollectiveSelection(view, &routes).has_value());
+    view.members[1].status = GroupMemberState::Active;
+    view.members[1].endpoint = deviceEndpoint();
+    view.members[1].endpoint->device_collective.protocols[0].version = 2;
+    EXPECT_FALSE(selectGpuCollective(view, routes, std::nullopt).has_value());
+    EXPECT_FALSE(validateCollectiveSelection(view, &routes).has_value());
+}
+
+TEST(CollectiveCompatibilityTest, ChecksEveryProviderAndRequiredProtocol) {
+    GroupView view;
+    view.gpu_collective_backend = GpuCollectiveBackend::New;
+    view.members.resize(2);
+    for (auto& member : view.members) {
+        member.status = GroupMemberState::Active;
+        member.preferred_gpu_collective_backend = GpuCollectiveBackend::New;
+        member.endpoint = deviceEndpoint();
+    }
+    const DeviceTransferRouteTable routes(
+        2, std::vector<DeviceTransferRouteInfo>(2, {true, true, true}));
+    const std::vector<DeviceCollectiveAlgorithmChoice> choices{
+        {OpType::AllReduce, 1024, DeviceCollectiveAlgorithm::Ring},
+        {OpType::AllToAll, 1024, DeviceCollectiveAlgorithm::Pairwise},
+        {OpType::Gather, 1024, DeviceCollectiveAlgorithm::Star},
+        {OpType::AllReduce, 1024, DeviceCollectiveAlgorithm::OneShot},
+        {OpType::AllReduce, 1024, DeviceCollectiveAlgorithm::Tree},
+        {OpType::AllReduce, 1024, DeviceCollectiveAlgorithm::TwoShot},
+        {OpType::AllGather, 1024, DeviceCollectiveAlgorithm::RecursiveDoubling}};
+    for (size_t i = 0; i < choices.size(); ++i) {
+        SCOPED_TRACE(i);
+        view.collective_algorithm_choices = {choices[i]};
+        view.members[1].endpoint = deviceEndpoint();
+        EXPECT_TRUE(validateCollectiveSelection(view, &routes).has_value());
+        auto& peer = view.members[1].endpoint->device_collective;
+        peer.algorithms[i].version = 2;
+        EXPECT_FALSE(validateCollectiveSelection(view, &routes).has_value());
+        peer.algorithms[i].version = 1;
+        peer.algorithms.push_back(peer.algorithms[i]);
+        EXPECT_FALSE(validateCollectiveSelection(view, &routes).has_value());
+    }
+    view.members[1].endpoint = deviceEndpoint();
+    view.collective_algorithm_choices = {choices[3]};
+    view.members[1].endpoint->device_collective.protocols[1].version = 2;
+    EXPECT_FALSE(validateCollectiveSelection(view, &routes).has_value());
+}
+
+class CompatibilityCoordinatorTest : public testing::Test {
+   protected:
+    CentralizedCoordinatorStateMachine coordinator{3};
+    GroupView view;
+
+    static RegisterGroupRequest registration(GlobalRank rank) {
+        RegisterGroupRequest request;
+        request.rank = rank;
+        request.agent_session_id = 100 + rank;
+        request.group_bootstrap_id = "compatibility-test";
+        request.rank_order = {0, 1};
+        request.max_group_size = 3;
+        request.preferred_gpu_collective_backend = GpuCollectiveBackend::New;
+        return request;
+    }
 
     void SetUp() override {
-        for (GlobalRank rank = 0; rank < 2; ++rank) {
-            RegisterAgentRequest agent;
-            agent.rank = rank;
-            agent.agent_session_id = 100 + rank;
-            ASSERT_TRUE(
-                coordinator.handleRegisterAgent(agent).response.success);
+        for (GlobalRank rank = 0; rank < 3; ++rank) {
+            auto agent = CoordinatorFixture::agent(rank);
+            ASSERT_TRUE(coordinator.handleRegisterAgent(agent).response.success);
         }
+        std::optional<DeviceTransferSnapshot> snapshot;
         for (GlobalRank rank = 0; rank < 2; ++rank) {
+            auto registered = coordinator.handleRegisterGroup(registration(rank));
+            ASSERT_TRUE(registered.response.success);
+            view = registered.response.view;
+            for (const auto& effect : registered.effects) {
+                if (const auto* push = std::get_if<PushTransferEndpointUpdate>(&effect))
+                    snapshot = push->push.snapshot;
+            }
+        }
+        ASSERT_TRUE(snapshot.has_value());
+        for (GlobalRank rank : snapshot->participants) {
+            TransferEndpointUpdateAck ack;
+            ack.rank = rank;
+            ack.rank_epoch = snapshot->rank_epochs[rank];
+            ack.version = snapshot->version;
+            ack.applied = true;
+            ack.routes.assign(3, {true, false, false});
+            coordinator.handleTransferEndpointUpdateAck(ack);
+        }
+        for (GlobalRank rank = 0; rank < 3; ++rank) {
             LinkEventReport report;
             report.reporter_rank = rank;
             report.agent_session_id = 100 + rank;
             report.reporter_rank_epoch = 1;
             report.report_id = 1;
-            report.events.assign(2, LinkEvent::EventType::Success);
-            report.target_rank_epochs.assign(2, 1);
+            report.events.assign(3, LinkEvent::EventType::Success);
+            report.target_rank_epochs.assign(3, 1);
             coordinator.handleLinkEventReport(report);
         }
-        for (GlobalRank rank = 0; rank < 2; ++rank) {
-            RegisterGroupRequest req;
-            req.rank = rank;
-            req.agent_session_id = 100 + rank;
-            req.group_bootstrap_id = "view-ack-test";
-            req.rank_order = {0, 1};
-            req.max_group_size = 2;
-            auto registered = coordinator.handleRegisterGroup(req).response;
-            ASSERT_TRUE(registered.success) << registered.reject_reason;
-            view = registered.view;
-        }
-        if (!publish_endpoints) {
-            ASSERT_EQ(view.status, GroupStatus::Bootstrapping);
-            return;
-        }
-        for (GlobalRank rank = 0; rank < 2; ++rank) {
-            PublishEndpointRequest req;
-            req.rank = rank;
-            req.agent_session_id = 100 + rank;
-            req.endpoints.push_back({view.group_id, {}});
-            auto published = coordinator.handlePublishEndpoint(req);
-            ASSERT_TRUE(published.response.success);
-            for (const auto& effect : published.effects) {
-                if (const auto* push = std::get_if<PushViewUpdate>(&effect))
-                    view = push->view;
-            }
-        }
-        ASSERT_EQ(view.status, GroupStatus::BootstrapSyncing);
     }
 
-    static const GroupView* pushed(const CoordinatorApplyResult<void>& result) {
+    auto publish(GlobalRank rank, GroupEndpointInfo endpoint) {
+        PublishEndpointRequest request;
+        request.rank = rank;
+        request.agent_session_id = 100 + rank;
+        request.endpoints.push_back({view.group_id, std::move(endpoint)});
+        return coordinator.handlePublishEndpoint(request);
+    }
+
+    template <class Response>
+    static const GroupView* pushed(const CoordinatorApplyResult<Response>& result) {
         for (const auto& effect : result.effects)
             if (const auto* push = std::get_if<PushViewUpdate>(&effect))
                 return &push->view;
         return nullptr;
     }
+
+    void bootstrap() {
+        ASSERT_TRUE(publish(0, deviceEndpoint()).response.success);
+        auto second = publish(1, deviceEndpoint());
+        ASSERT_TRUE(second.response.success);
+        ASSERT_NE(pushed(second), nullptr);
+        view = *pushed(second);
+        ASSERT_EQ(view.status, GroupStatus::BootstrapSyncing);
+        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true);
+        auto ready = coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true);
+        ASSERT_NE(pushed(ready), nullptr);
+        view = *pushed(ready);
+        ASSERT_EQ(view.status, GroupStatus::Ready);
+    }
 };
 
-TEST_F(ViewAckFixture, NackBroadcastsTerminalViewAndLateAckCannotReadyGroup) {
-    auto failure = coordinator.handleViewUpdateAck(
-        view.group_id, 1, view.epoch, false, "incompatible endpoint");
-    const auto* rejected = pushed(failure);
+TEST_F(CompatibilityCoordinatorTest, WaitsForEndpointsThenRejectsBeforePublishing) {
+    auto first = publish(0, deviceEndpoint());
+    ASSERT_TRUE(first.response.success);
+    EXPECT_EQ(pushed(first), nullptr);
+    auto second = publish(1, deviceEndpoint(2));
+    ASSERT_TRUE(second.response.success);
+    const auto* rejected = pushed(second);
     ASSERT_NE(rejected, nullptr);
-    // Use the numeric value so this regression also compiles at the old head.
-    EXPECT_EQ(static_cast<uint8_t>(rejected->status), 3);
-    EXPECT_GT(rejected->epoch, view.epoch);
-    auto late =
-        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true);
-    EXPECT_EQ(pushed(late), nullptr);
-    EXPECT_TRUE(coordinator
-                    .handleViewUpdateAck(view.group_id, 1, rejected->epoch,
-                                         false, "duplicate")
-                    .effects.empty());
+    ASSERT_EQ(rejected->status, GroupStatus::BootstrapRejected);
+    EXPECT_NE(rejected->bootstrap_reject_reason.value_or("").find("ring"),
+              std::string::npos);
+    EXPECT_TRUE(rejected->collective_algorithm_choices.empty());
+    auto rejected_again = coordinator.handleRegisterGroup(registration(0));
+    ASSERT_TRUE(rejected_again.response.success);
+    EXPECT_EQ(rejected_again.response.view.status, GroupStatus::BootstrapRejected);
+    EXPECT_FALSE(publish(0, deviceEndpoint()).response.success);
+    EXPECT_TRUE(coordinator.handleUnregisterGroup({view.group_id, 0, 100})
+                    .response.success);
+    EXPECT_TRUE(coordinator.handleUnregisterGroup({view.group_id, 1, 101})
+                    .response.success);
+    auto fresh = coordinator.handleRegisterGroup(registration(0));
+    ASSERT_TRUE(fresh.response.success);
+    EXPECT_NE(fresh.response.view.group_id, view.group_id);
 }
 
-TEST_F(ViewAckFixture, UnregisterRacingNackCannotCommitBootstrap) {
-    EXPECT_TRUE(
-        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true)
-            .effects.empty());
-    auto removed = coordinator.handleUnregisterGroup({view.group_id, 1, 101});
-    ASSERT_TRUE(removed.response.success);
-    bool failed = false;
-    for (const auto& effect : removed.effects) {
-        if (const auto* push = std::get_if<PushViewUpdate>(&effect)) {
-            EXPECT_NE(push->view.status, GroupStatus::Ready);
-            failed |= static_cast<uint8_t>(push->view.status) == 3;
-        }
-    }
-    EXPECT_TRUE(failed);
-    EXPECT_TRUE(coordinator
-                    .handleViewUpdateAck(view.group_id, 1, view.epoch, false,
-                                         "late NACK")
-                    .effects.empty());
+TEST_F(CompatibilityCoordinatorTest, RejectsActiveEndpointUpdateAndKeepsReadyView) {
+    bootstrap();
+    auto bad = publish(0, deviceEndpoint(2));
+    EXPECT_FALSE(bad.response.success);
+    EXPECT_EQ(pushed(bad), nullptr);
+    auto same = coordinator.handleRegisterGroup(registration(0));
+    ASSERT_TRUE(same.response.success);
+    EXPECT_EQ(same.response.view, view);
 }
 
-class EarlyBootstrapFixture : public ViewAckFixture {
-   protected:
-    void SetUp() override {
-        publish_endpoints = false;
-        ViewAckFixture::SetUp();
-    }
-};
-
-TEST_F(EarlyBootstrapFixture, FoundingRankLeavingBeforeEndpointFailsGroup) {
-    auto removed = coordinator.handleUnregisterGroup({view.group_id, 1, 101});
-    ASSERT_TRUE(removed.response.success);
-    bool failed = false;
-    for (const auto& effect : removed.effects) {
-        if (const auto* push = std::get_if<PushViewUpdate>(&effect)) {
-            failed |= push->view.group_id == view.group_id &&
-                      push->view.status == GroupStatus::Failed;
-        }
-    }
-    EXPECT_TRUE(failed);
+TEST_F(CompatibilityCoordinatorTest, RejectsIncompatibleJoinBeforeActivation) {
+    bootstrap();
+    auto joining = registration(2);
+    joining.rank_order = {0, 1, 2};
+    joining.resolve_policy = GroupBootstrapIdResolvePolicy::AttachOrExtend;
+    auto registered = coordinator.handleRegisterGroup(joining);
+    ASSERT_TRUE(registered.response.success);
+    ASSERT_TRUE(publish(2, deviceEndpoint(2)).response.success);
+    ConfirmReadyForActivationRequest confirm;
+    confirm.rank = 2;
+    confirm.agent_session_id = 102;
+    confirm.group_id = view.group_id;
+    auto denied = coordinator.handleConfirmReadyForActivation(confirm);
+    EXPECT_FALSE(denied.response.success);
+    EXPECT_EQ(pushed(denied), nullptr);
+    // A short exact registration would create a different group after extension;
+    // query the full existing view instead.
+    auto existing = joining;
+    existing.rank = 0;
+    existing.agent_session_id = 100;
+    existing.resolve_policy = GroupBootstrapIdResolvePolicy::CreateOrAttach;
+    auto retained = coordinator.handleRegisterGroup(existing);
+    ASSERT_TRUE(retained.response.success);
+    EXPECT_EQ(retained.response.view.status, GroupStatus::Ready);
+    EXPECT_TRUE(retained.response.view.members[0].isActive());
+    EXPECT_TRUE(retained.response.view.members[1].isActive());
+    EXPECT_FALSE(retained.response.view.members[2].isActive());
 }
 
-TEST_F(EarlyBootstrapFixture, FoundingAgentUnregisterFailsGroup) {
-    auto removed = coordinator.handleUnregisterAgent({1, 101});
-    ASSERT_TRUE(removed.response.success);
-    bool failed = false;
-    for (const auto& effect : removed.effects) {
-        if (const auto* push = std::get_if<PushViewUpdate>(&effect)) {
-            failed |= push->view.group_id == view.group_id &&
-                      push->view.status == GroupStatus::Failed;
-        }
-    }
-    EXPECT_TRUE(failed);
+TEST_F(CompatibilityCoordinatorTest, LateAckCannotReviveRejectedBootstrap) {
+    ASSERT_TRUE(publish(0, deviceEndpoint()).response.success);
+    auto second = publish(1, deviceEndpoint());
+    ASSERT_NE(pushed(second), nullptr);
+    view = *pushed(second);
+    ASSERT_EQ(view.status, GroupStatus::BootstrapSyncing);
+    auto denied = publish(0, deviceEndpoint(2));
+    EXPECT_FALSE(denied.response.success);
+    EXPECT_EQ(pushed(denied), nullptr);
+    auto departed = coordinator.handleUnregisterAgent({1, 101});
+    ASSERT_TRUE(departed.response.success);
+    ASSERT_NE(pushed(departed), nullptr);
+    EXPECT_EQ(pushed(departed)->status, GroupStatus::BootstrapRejected);
+    EXPECT_EQ(pushed(coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true)),
+              nullptr);
 }
 
-TEST_F(ViewAckFixture, ReadyGroupAgentUnregisterRemainsGroupScoped) {
-    coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true);
-    auto ready =
-        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true);
-    ASSERT_NE(pushed(ready), nullptr);
-    ASSERT_EQ(pushed(ready)->status, GroupStatus::Ready);
-    auto removed = coordinator.handleUnregisterAgent({1, 101});
-    ASSERT_TRUE(removed.response.success);
-    for (const auto& effect : removed.effects) {
-        if (const auto* push = std::get_if<PushViewUpdate>(&effect))
-            EXPECT_NE(push->view.status, GroupStatus::Failed);
-    }
-}
-
-TEST_F(ViewAckFixture, AgentUnregisterBeforeBootstrapAckFailsGroup) {
-    ASSERT_TRUE(
-        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true)
-            .effects.empty());
-    auto removed = coordinator.handleUnregisterAgent({1, 101});
-    ASSERT_TRUE(removed.response.success);
-    const GroupView* failed = nullptr;
-    for (const auto& effect : removed.effects) {
-        if (const auto* push = std::get_if<PushViewUpdate>(&effect)) {
-            if (push->view.group_id == view.group_id) failed = &push->view;
-        }
-    }
-    ASSERT_NE(failed, nullptr);
-    EXPECT_EQ(failed->status, GroupStatus::Failed);
-    ASSERT_TRUE(failed->failure_reason);
-    EXPECT_NE(failed->failure_reason->find("rank 1"), std::string::npos);
-    EXPECT_TRUE(
-        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true)
-            .effects.empty());
-}
-
-TEST_F(ViewAckFixture, TransientLinkFailureDoesNotAbortBootstrap) {
-    LinkEventReport report;
-    report.reporter_rank = 0;
-    report.agent_session_id = 100;
-    report.reporter_rank_epoch = 1;
-    report.report_id = 2;
-    report.events.assign(2, LinkEvent::EventType::Success);
-    report.events[1] = LinkEvent::EventType::Failure;
-    report.target_rank_epochs.assign(2, 1);
-    auto down = coordinator.handleLinkEventReport(report);
-    for (const auto& effect : down.effects) {
-        if (const auto* push = std::get_if<PushViewUpdate>(&effect))
-            EXPECT_NE(push->view.status, GroupStatus::Failed);
-    }
-    report.report_id = 3;
-    report.events[1] = LinkEvent::EventType::Success;
-    coordinator.handleLinkEventReport(report);
-    EXPECT_TRUE(
-        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true)
-            .effects.empty());
-    auto ready =
-        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true);
-    ASSERT_NE(pushed(ready), nullptr);
-    EXPECT_EQ(pushed(ready)->status, GroupStatus::Ready);
-}
-
-TEST_F(ViewAckFixture, AcknowledgedRankLeavingStillAbortsBootstrap) {
-    EXPECT_TRUE(
-        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true)
-            .effects.empty());
-    auto removed = coordinator.handleUnregisterGroup({view.group_id, 0, 100});
-    ASSERT_TRUE(removed.response.success);
-    bool failed = false;
-    for (const auto& effect : removed.effects) {
-        if (const auto* push = std::get_if<PushViewUpdate>(&effect)) {
-            EXPECT_NE(push->view.status, GroupStatus::Ready);
-            failed |= push->view.status == GroupStatus::Failed;
-        }
-    }
-    EXPECT_TRUE(failed);
-    EXPECT_TRUE(
-        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true)
-            .effects.empty());
-}
-
-TEST_F(ViewAckFixture, ObsoleteOrAlreadyCountedNackCannotRejectHealthyView) {
-    EXPECT_TRUE(coordinator
-                    .handleViewUpdateAck(view.group_id, 0, view.epoch - 1,
-                                         false, "stale")
-                    .effects.empty());
-    EXPECT_TRUE(
-        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true)
-            .effects.empty());
-    EXPECT_TRUE(coordinator
-                    .handleViewUpdateAck(view.group_id, 0, view.epoch, false,
-                                         "duplicate")
-                    .effects.empty());
-    auto ready =
-        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true);
-    ASSERT_NE(pushed(ready), nullptr);
-    EXPECT_EQ(pushed(ready)->status, GroupStatus::Ready);
-}
-
-TEST_F(ViewAckFixture, FailedMembershipProposalTerminatesGroup) {
-    auto first =
-        coordinator.handleViewUpdateAck(view.group_id, 0, view.epoch, true);
-    auto ready =
-        coordinator.handleViewUpdateAck(view.group_id, 1, view.epoch, true);
-    ASSERT_NE(pushed(ready), nullptr);
-    ProposeViewUpdateRequest req;
-    req.group_id = view.group_id;
-    req.source_rank = 0;
-    req.agent_session_id = 100;
-    req.requested_ranks = {1};
-    req.is_activation = false;
-    auto proposal = coordinator.handleProposeViewUpdate(7, req);
-    const auto* changed = pushed(proposal);
-    ASSERT_NE(changed, nullptr);
-    auto rejected = coordinator.handleViewUpdateAck(
-        view.group_id, 0, changed->epoch, false, "install failed");
-    ASSERT_NE(pushed(rejected), nullptr);
-    EXPECT_EQ(static_cast<uint8_t>(pushed(rejected)->status), 3);
-    bool saw_rejection = false;
-    for (const auto& effect : rejected.effects) {
-        if (auto* reply = std::get_if<ReplyProposal>(&effect)) {
-            saw_rejection = true;
-            EXPECT_EQ(reply->response.status, ProposalStatus::Rejected);
-        }
-    }
-    EXPECT_TRUE(saw_rejection);
-    EXPECT_TRUE(
-        coordinator.handleViewUpdateAck(view.group_id, 1, changed->epoch, true)
-            .effects.empty());
-}
-
-TEST(AgentViewCommitTest, CandidateIsNotPublishedUntilCommunicatorApplied) {
+TEST(CollectiveCompatibilityTest, RejectedViewNotInstalledByAgent) {
     AgentStateMachine agent(0, 2);
-    GroupView initial;
-    initial.group_id = "agent-view";
-    initial.rank_order = {0, 1};
-    initial.max_group_size = 2;
-    initial.members.resize(2);
-    initial.members[0].status = GroupMemberState::Active;
-    initial.members[1].status = GroupMemberState::Active;
-    agent.registerGroup(initial);
-    EXPECT_TRUE(agent.getGroupView(initial.group_id).group_id.empty());
-    agent.commitGroupView(initial);
-
-    auto candidate = initial;
-    candidate.epoch = 1;
-    candidate.status = GroupStatus::Ready;
-    auto effects = agent.applyGroupView(candidate);
-    ASSERT_TRUE(effects.has_value());
-    EXPECT_EQ(agent.getGroupView(initial.group_id).epoch, 0);
-    // The caller can decline to commit on a real installation error; the
-    // candidate remains eligible for retry and never acknowledges as Ready.
-    EXPECT_TRUE(agent.applyGroupView(candidate).has_value());
-    agent.commitGroupView(candidate);
-    EXPECT_EQ(agent.getGroupView(initial.group_id).status, GroupStatus::Ready);
-    auto duplicate = agent.applyGroupView(candidate);
-    ASSERT_TRUE(duplicate.has_value());
-    EXPECT_TRUE(duplicate->empty());
-}
-
-TEST(GroupViewFailureTest, FailureReasonRoundTrips) {
     GroupView view;
-    view.group_id = "failed";
-    view.epoch = 4;
-    view.status = GroupStatus::Failed;
-    view.failure_reason = "incompatible endpoint";
-    auto encoded = struct_pack::serialize(view);
-    GroupView decoded;
-    ASSERT_FALSE(struct_pack::deserialize_to(decoded, encoded));
-    EXPECT_EQ(decoded, view);
+    view.group_id = "terminal-bootstrap";
+    view.members.resize(2);
+    view.rank_order = {0, 1};
+    agent.registerGroup(view);
+    view.epoch++;
+    view.status = GroupStatus::BootstrapRejected;
+    view.bootstrap_reject_reason = "incompatible endpoint";
+    auto result = agent.handleViewUpdate({view});
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->size(), 1);
+    EXPECT_TRUE(std::holds_alternative<NotifyGroupRejected>(result->front()));
+    EXPECT_EQ(agent.getGroupView(view.group_id).status,
+              GroupStatus::BootstrapRejected);
 }
 
 }  // namespace

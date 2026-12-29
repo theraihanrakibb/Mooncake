@@ -1,6 +1,7 @@
 #include "control_plane/collective_selection.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <limits>
 #include <span>
@@ -58,6 +59,42 @@ bool algorithmSupportsOperation(DeviceCollectiveAlgorithm algorithm,
     return false;
 }
 
+// Provider keys are wire names, which differ from two CLI names.
+std::string_view algorithmEndpointKey(DeviceCollectiveAlgorithm algorithm) {
+    if (algorithm == DeviceCollectiveAlgorithm::OneShot) return "one_shot";
+    if (algorithm == DeviceCollectiveAlgorithm::TwoShot) return "two_shot";
+    return algorithmName(algorithm);
+}
+
+std::string_view requiredProtocol(DeviceCollectiveAlgorithm algorithm) {
+    return algorithm == DeviceCollectiveAlgorithm::OneShot ? "ll" : "simple";
+}
+
+// Each participant advertises its local provider version. Reject missing,
+// ambiguous or differing versions before any participant installs a view.
+bool compatibleProvider(
+    const GroupView& view, std::span<const size_t> active,
+    std::string_view key, bool protocol) {
+    std::optional<uint32_t> version;
+    for (const auto rank : active) {
+        const auto& endpoint = view.members[rank].endpoint->device_collective;
+        const auto& providers =
+            protocol ? endpoint.protocols : endpoint.algorithms;
+        const ProviderEndpoint* match = nullptr;
+        for (const auto& provider : providers) {
+            if (provider.key != key) continue;
+            if (match) return false;
+            match = &provider;
+        }
+        if (!match || match->version == 0 ||
+            (version && *version != match->version)) {
+            return false;
+        }
+        version = match->version;
+    }
+    return true;
+}
+
 bool requiresDirectAtomics(DeviceCollectiveAlgorithm algorithm) noexcept {
     return algorithm == DeviceCollectiveAlgorithm::OneShot ||
            algorithm == DeviceCollectiveAlgorithm::TwoShot;
@@ -112,6 +149,11 @@ bool groupHasDirectAtomicsRoutes(
     return true;
 }
 
+PGResult<void> validateAlgorithmChoices(
+    const GroupView& view,
+    std::span<const DeviceCollectiveAlgorithmChoice> choices,
+    const DeviceTransferRouteTable* installed_routes);
+
 // Returns whether OneShot can be selected for the group's active members.
 // OneShot is not usable in every case: each active rank must advertise
 // OneShot, and every pair of active ranks must have a directly addressable
@@ -125,20 +167,11 @@ bool groupHasDirectAtomicsRoutes(
 // kernels remain usable after arbitrary group expansion.
 bool groupSupportsOneShot(const GroupView& view,
                           const DeviceTransferRouteTable& installed_routes) {
-    std::vector<size_t> active;
-    for (size_t rank = 0; rank < view.members.size(); ++rank) {
-        const auto& member = view.members[rank];
-        if (!member.isActive()) continue;
-        if (!member.endpoint ||
-            !member.endpoint->device_collective.supportsAlgorithm(
-                DeviceCollectiveAlgorithm::OneShot)) {
-            return false;
-        }
-        active.push_back(rank);
-    }
-    if (active.empty()) return false;
-    if (active.size() == 1) return true;
-    return groupHasDirectAtomicsRoutes(active, installed_routes);
+    const std::array choice{DeviceCollectiveAlgorithmChoice{
+        OpType::AllReduce, 512 * 1024, DeviceCollectiveAlgorithm::OneShot}};
+    return std::any_of(view.members.begin(), view.members.end(),
+                       [](const auto& member) { return member.isActive(); }) &&
+           validateAlgorithmChoices(view, choice, &installed_routes).has_value();
 }
 
 std::vector<DeviceCollectiveAlgorithmChoice> selectDeviceCollectiveAlgorithms(
@@ -246,10 +279,18 @@ PGResult<void> validateAlgorithmChoices(
                 PGErrorCode::NotSupported,
                 "active member has not published a device collective endpoint");
         }
-        if (member.endpoint->device_collective.view_epoch_signal_count == 0) {
+        const auto& endpoint = member.endpoint->device_collective;
+        const auto signal_bytes = uint64_t{endpoint.view_epoch_signal_count} *
+                                  sizeof(uint64_t);
+        if (endpoint.view_epoch_signal_count == 0 ||
+            endpoint.view_epoch_signal_count <
+                static_cast<uint32_t>(view.max_group_size) ||
+            endpoint.view_epoch_signal % alignof(uint64_t) != 0 ||
+            endpoint.view_epoch_signal >
+                std::numeric_limits<uint64_t>::max() - signal_bytes) {
             return makePGError(PGErrorCode::NotSupported,
-                               "active member lacks required view-epoch "
-                               "signals for the new GPU collective backend");
+                               "active member has an invalid view-epoch "
+                               "signal range");
         }
         active.push_back(rank);
     }
@@ -272,6 +313,17 @@ PGResult<void> validateAlgorithmChoices(
                                        "' is not supported by every active "
                                        "rank");
             }
+        }
+        if (!compatibleProvider(view, active,
+                                algorithmEndpointKey(choice.algorithm), false)) {
+            return makePGError(PGErrorCode::NotSupported,
+                               "incompatible algorithm endpoint: " + name);
+        }
+        const auto protocol = requiredProtocol(choice.algorithm);
+        if (!compatibleProvider(view, active, protocol, true)) {
+            return makePGError(PGErrorCode::NotSupported,
+                               "incompatible required protocol endpoint: " +
+                                   std::string(protocol));
         }
         if (requiresDirectAtomics(choice.algorithm) && active.size() > 1 &&
             installed_routes != nullptr &&
@@ -436,35 +488,8 @@ PGResult<void> validateCollectiveSelection(
                                "GPU collective backend");
         }
     }
-    PG_TRY(validateAlgorithmChoices(view, view.collective_algorithm_choices,
-                                    installed_routes));
-    // An existing group must not install incompatible provider versions when
-    // admitting a rank or replacing an endpoint. Keep this independent of the
-    // selected algorithm's communication schedule and version numbering.
-    for (const auto& choice : view.collective_algorithm_choices) {
-        auto key = algorithmName(choice.algorithm);
-        if (choice.algorithm == DeviceCollectiveAlgorithm::OneShot)
-            key = "one_shot";
-        else if (choice.algorithm == DeviceCollectiveAlgorithm::TwoShot)
-            key = "two_shot";
-        std::optional<uint32_t> version;
-        for (const auto& member : view.members) {
-            if (!member.isActive()) continue;
-            const auto& endpoints =
-                member.endpoint->device_collective.algorithms;
-            const auto endpoint = std::find_if(
-                endpoints.begin(), endpoints.end(),
-                [&](const auto& entry) { return entry.key == key; });
-            if (endpoint == endpoints.end() ||
-                (version && endpoint->version != *version)) {
-                return makePGError(
-                    PGErrorCode::NotSupported,
-                    "incompatible algorithm endpoint: " + std::string(key));
-            }
-            version = endpoint->version;
-        }
-    }
-    return {};
+    return validateAlgorithmChoices(view, view.collective_algorithm_choices,
+                                    installed_routes);
 }
 
 }  // namespace mooncake
